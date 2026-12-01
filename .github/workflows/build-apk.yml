@@ -612,7 +612,7 @@ jobs:
                               val rows = ArrayList<List<String>>()
                               for (tr in n.select("tr")) {
                                   rows.add(
-                                      tr.children().filter { it.tagName() == "td" || it.tagName() == "th" }
+                                      tr.children().toList().filter { it.tagName() == "td" || it.tagName() == "th" }
                                           .map { cellText(inlineMd(it)) }
                                   )
                               }
