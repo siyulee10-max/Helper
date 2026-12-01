@@ -1,0 +1,1421 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Loyiha fayllarini yaratish
+        run: |
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "mdconv"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx3g
+          EOF
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.tommy.mdconv"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.tommy.mdconv"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+              packaging {
+                  resources {
+                      excludes += setOf("/META-INF/{AL2.0,LGPL2.1}", "META-INF/DEPENDENCIES")
+                  }
+              }
+          }
+
+          dependencies {
+              implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+              implementation("org.jsoup:jsoup:1.17.2")
+          }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="MD Converter"
+                  android:allowBackup="false"
+                  android:theme="@android:style/Theme.Material.Light">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/java/com/tommy/mdconv
+          cat > app/src/main/java/com/tommy/mdconv/Converter.kt <<'EOF'
+          package com.tommy.mdconv
+
+          import android.content.Context
+          import android.util.Xml
+          import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+          import com.tom_roush.pdfbox.pdmodel.PDDocument
+          import com.tom_roush.pdfbox.text.PDFTextStripper
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import org.jsoup.Jsoup
+          import org.jsoup.nodes.Element
+          import org.jsoup.nodes.TextNode
+          import org.xmlpull.v1.XmlPullParser
+          import java.io.ByteArrayInputStream
+          import java.io.InputStream
+          import java.util.zip.ZipInputStream
+
+          object Converter {
+
+              val SUPPORTED = listOf(
+                  "pdf", "docx", "pptx", "xlsx", "csv", "tsv", "json", "html", "htm", "txt", "md"
+              )
+
+              fun convert(ctx: Context, name: String, input: InputStream): String {
+                  return when (name.substringAfterLast('.', "").lowercase()) {
+                      "pdf" -> pdf(ctx, input)
+                      "docx" -> docx(input)
+                      "pptx" -> pptx(input)
+                      "xlsx" -> xlsx(input)
+                      "csv" -> csv(readText(input), null)
+                      "tsv" -> csv(readText(input), '\t')
+                      "json" -> json(readText(input))
+                      "html", "htm" -> html(input)
+                      "txt", "md" -> readText(input).trim() + "\n"
+                      else -> throw IllegalArgumentException("Bu format qoʻllanmaydi: $name")
+                  }
+              }
+
+              // ---------- umumiy yordamchilar ----------
+
+              private fun readText(input: InputStream): String =
+                  String(input.readBytes(), Charsets.UTF_8).removePrefix("\uFEFF").replace("\r\n", "\n")
+
+              private fun readZip(input: InputStream, want: (String) -> Boolean): Map<String, ByteArray> {
+                  val m = LinkedHashMap<String, ByteArray>()
+                  ZipInputStream(input).use { zip ->
+                      while (true) {
+                          val e = zip.nextEntry ?: break
+                          val n = e.name.replace('\\', '/')
+                          if (!e.isDirectory && want(n)) m[n] = zip.readBytes()
+                      }
+                  }
+                  return m
+              }
+
+              private fun parser(data: ByteArray): XmlPullParser {
+                  val p = Xml.newPullParser()
+                  p.setInput(ByteArrayInputStream(data), "UTF-8")
+                  return p
+              }
+
+              private fun XmlPullParser.local(): String = (this.name ?: "").substringAfter(':')
+
+              private fun XmlPullParser.at(local: String): String {
+                  for (i in 0 until this.attributeCount) {
+                      if (this.getAttributeName(i).substringAfter(':') == local) return this.getAttributeValue(i) ?: ""
+                  }
+                  return ""
+              }
+
+              private fun cellText(s: String): String =
+                  s.trim().replace("|", "\\|").replace("\n", "<br>")
+
+              private fun appendTable(out: StringBuilder, rows: List<List<String>>) {
+                  if (rows.isEmpty()) return
+                  val cols = rows.maxOf { it.size }
+                  if (cols == 0) return
+                  fun line(r: List<String>) =
+                      "| " + (0 until cols).joinToString(" | ") { r.getOrElse(it) { "" } } + " |\n"
+                  out.append("\n").append(line(rows[0]))
+                  out.append("|").append(" --- |".repeat(cols)).append("\n")
+                  for (i in 1 until rows.size) out.append(line(rows[i]))
+                  out.append("\n")
+              }
+
+              private fun tidy(sb: CharSequence): String =
+                  sb.toString().replace(Regex("\n{3,}"), "\n\n").trim() + "\n"
+
+              // ---------- PDF ----------
+
+              fun pdf(ctx: Context, input: InputStream): String {
+                  PDFBoxResourceLoader.init(ctx.applicationContext)
+                  val text = PDDocument.load(input).use { doc -> PDFTextStripper().getText(doc) }
+                  return text.replace("\r\n", "\n").lines().joinToString("\n") { it.trimEnd() }.trim() + "\n"
+              }
+
+              // ---------- DOCX ----------
+
+              fun docx(input: InputStream): String {
+                  val files = readZip(input) { it.startsWith("word/") }
+                  val data = files["word/document.xml"]
+                      ?: throw IllegalArgumentException("Bu DOCX fayl emas (word/document.xml yoʻq)")
+                  val result = docxBody(data)
+                  if (result.isNotBlank()) return result
+
+                  // Matn topilmadi: qoʻshimcha manbalar (altChunk: html) va tashxis
+                  for ((n, b) in files) {
+                      val l = n.lowercase()
+                      if (l.endsWith(".html") || l.endsWith(".htm")) {
+                          val h = html(ByteArrayInputStream(b))
+                          if (h.isNotBlank()) return h
+                      }
+                  }
+                  for ((n, b) in files) {
+                      val l = n.lowercase()
+                      if (l.endsWith(".mht") || l.endsWith(".mhtml")) {
+                          val raw = String(b, Charsets.ISO_8859_1)
+                          val txt = if (raw.contains("quoted-printable", true)) String(qpDecode(raw), Charsets.UTF_8)
+                          else String(b, Charsets.UTF_8)
+                          val i = txt.indexOf("<html", ignoreCase = true)
+                          if (i >= 0) {
+                              val h = html(ByteArrayInputStream(txt.substring(i).toByteArray()))
+                              if (h.isNotBlank()) return h
+                          }
+                      }
+                  }
+                  val head = String(data, Charsets.UTF_8).take(400).replace("\n", " ")
+                  throw IllegalStateException(
+                      "Matn topilmadi. Fayl ichida: " + files.keys.joinToString(", ") + ". document.xml boshi: " + head
+                  )
+              }
+
+              private fun qpDecode(s: String): ByteArray {
+                  val o = java.io.ByteArrayOutputStream()
+                  var i = 0
+                  while (i < s.length) {
+                      val c = s[i]
+                      if (c == '=' && i + 1 < s.length) {
+                          if (s[i + 1] == '\n') { i += 2; continue }
+                          if (s[i + 1] == '\r' && i + 2 < s.length && s[i + 2] == '\n') { i += 3; continue }
+                          val h = s.substring(i + 1, minOf(i + 3, s.length)).toIntOrNull(16)
+                          if (h != null) { o.write(h); i += 3; continue }
+                      }
+                      o.write(c.code and 0xFF)
+                      i++
+                  }
+                  return o.toByteArray()
+              }
+
+              private fun docxBody(data: ByteArray): String {
+                  val p = parser(data)
+                  val out = StringBuilder()
+                  val para = StringBuilder()
+                  val run = StringBuilder()
+                  val cell = StringBuilder()
+                  var row = ArrayList<String>()
+                  val rows = ArrayList<List<String>>()
+                  var style = ""
+                  var outline = -1
+                  var isList = false
+                  var level = 0
+                  var bold = false
+                  var italic = false
+                  var tableDepth = 0
+                  var prevList = false
+
+                  fun flag(): Boolean { val v = p.at("val"); return v != "0" && v != "false" }
+
+                  fun flushRun() {
+                      val t = run.toString()
+                      run.setLength(0)
+                      val core = t.trim()
+                      if (core.isEmpty()) { para.append(t); return }
+                      val i = t.indexOf(core)
+                      val open = (if (bold) "**" else "") + (if (italic) "*" else "")
+                      val close = (if (italic) "*" else "") + (if (bold) "**" else "")
+                      para.append(t.substring(0, i)).append(open).append(core).append(close)
+                          .append(t.substring(i + core.length))
+                  }
+
+                  var ev = p.eventType
+                  while (ev != XmlPullParser.END_DOCUMENT) {
+                      if (ev == XmlPullParser.START_TAG) {
+                          when (p.local()) {
+                              "tbl" -> { if (tableDepth == 0) rows.clear(); tableDepth++ }
+                              "tr" -> if (tableDepth == 1) row = ArrayList()
+                              "tc" -> if (tableDepth == 1) cell.setLength(0)
+                              "p" -> { para.setLength(0); style = ""; outline = -1; isList = false; level = 0 }
+                              "pStyle" -> style = p.at("val")
+                              "outlineLvl" -> outline = p.at("val").toIntOrNull() ?: -1
+                              "numPr" -> isList = true
+                              "ilvl" -> level = p.at("val").toIntOrNull() ?: 0
+                              "r" -> { bold = false; italic = false; run.setLength(0) }
+                              "b" -> bold = flag()
+                              "i" -> italic = flag()
+                              "t" -> run.append(p.nextText())
+                              "tab" -> run.append(" ")
+                              "br", "cr" -> run.append(" ")
+                          }
+                      } else if (ev == XmlPullParser.END_TAG) {
+                          when (p.local()) {
+                              "r" -> flushRun()
+                              "tc" -> if (tableDepth == 1) row.add(cellText(cell.toString()))
+                              "tr" -> if (tableDepth == 1) rows.add(row)
+                              "tbl" -> {
+                                  tableDepth--
+                                  if (tableDepth == 0) { appendTable(out, rows); prevList = false }
+                              }
+                              "p" -> {
+                                  val text = para.toString().replace("****", "").trim()
+                                  if (tableDepth > 0) {
+                                      if (text.isNotEmpty()) {
+                                          if (cell.isNotEmpty()) cell.append(" ")
+                                          cell.append(text)
+                                      }
+                                  } else if (text.isNotEmpty()) {
+                                      val h = when {
+                                          style.equals("Title", true) -> 1
+                                          style.startsWith("Heading", true) ->
+                                              style.filter { it.isDigit() }.toIntOrNull() ?: 1
+                                          outline in 0..5 -> outline + 1
+                                          else -> 0
+                                      }
+                                      if (h > 0) {
+                                          out.append("\n").append("#".repeat(minOf(h, 6))).append(" ")
+                                              .append(text.replace("**", "")).append("\n\n")
+                                          prevList = false
+                                      } else if (isList) {
+                                          out.append("  ".repeat(level)).append("- ").append(text).append("\n")
+                                          prevList = true
+                                      } else {
+                                          if (prevList) out.append("\n")
+                                          out.append(text).append("\n\n")
+                                          prevList = false
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                      ev = p.next()
+                  }
+                  return tidy(out)
+              }
+
+              // ---------- PPTX ----------
+
+              fun pptx(input: InputStream): String {
+                  val files = readZip(input) { it.startsWith("ppt/slides/slide") && it.endsWith(".xml") }
+                  if (files.isEmpty()) throw IllegalArgumentException("Bu PPTX fayl emas")
+                  val num = Regex("slide(\\d+)\\.xml")
+                  val ordered = files.entries.sortedBy { num.find(it.key)?.groupValues?.get(1)?.toIntOrNull() ?: 0 }
+                  val out = StringBuilder()
+                  var n = 0
+                  for ((_, data) in ordered) {
+                      n++
+                      val p = parser(data)
+                      var title = ""
+                      val body = ArrayList<String>()
+                      var shapeIsTitle = false
+                      var bullet = false
+                      val para = StringBuilder()
+                      var ev = p.eventType
+                      while (ev != XmlPullParser.END_DOCUMENT) {
+                          if (ev == XmlPullParser.START_TAG) {
+                              when (p.local()) {
+                                  "sp" -> shapeIsTitle = false
+                                  "ph" -> { val t = p.at("type"); if (t == "title" || t == "ctrTitle") shapeIsTitle = true }
+                                  "p" -> { para.setLength(0); bullet = false }
+                                  "buChar", "buAutoNum" -> bullet = true
+                                  "t" -> para.append(p.nextText())
+                                  "br" -> para.append(" ")
+                              }
+                          } else if (ev == XmlPullParser.END_TAG && p.local() == "p") {
+                              val t = para.toString().trim()
+                              if (t.isNotEmpty()) {
+                                  if (shapeIsTitle) title = if (title.isEmpty()) t else "$title $t"
+                                  else body.add(if (bullet) "- $t" else t)
+                              }
+                          }
+                          ev = p.next()
+                      }
+                      out.append("## ").append(if (title.isNotEmpty()) title else "Slayd $n").append("\n\n")
+                      var prevBullet = false
+                      for (b in body) {
+                          val isB = b.startsWith("- ")
+                          if (isB) out.append(b).append("\n")
+                          else { if (prevBullet) out.append("\n"); out.append(b).append("\n\n") }
+                          prevBullet = isB
+                      }
+                      out.append("\n")
+                  }
+                  return tidy(out)
+              }
+
+              // ---------- XLSX ----------
+
+              fun xlsx(input: InputStream): String {
+                  val files = readZip(input) {
+                      it == "xl/sharedStrings.xml" || it == "xl/workbook.xml" ||
+                          (it.startsWith("xl/worksheets/") && it.endsWith(".xml"))
+                  }
+                  val sheets = files.entries.filter { it.key.startsWith("xl/worksheets/") }
+                  if (sheets.isEmpty()) throw IllegalArgumentException("Bu XLSX fayl emas")
+
+                  // umumiy matnlar
+                  val shared = ArrayList<String>()
+                  files["xl/sharedStrings.xml"]?.let { d ->
+                      val p = parser(d)
+                      val cur = StringBuilder()
+                      var inPh = false
+                      var ev = p.eventType
+                      while (ev != XmlPullParser.END_DOCUMENT) {
+                          if (ev == XmlPullParser.START_TAG) {
+                              when (p.local()) {
+                                  "si" -> { cur.setLength(0); inPh = false }
+                                  "rPh" -> inPh = true
+                                  "t" -> { val s = p.nextText(); if (!inPh) cur.append(s) }
+                              }
+                          } else if (ev == XmlPullParser.END_TAG) {
+                              when (p.local()) {
+                                  "rPh" -> inPh = false
+                                  "si" -> shared.add(cur.toString())
+                              }
+                          }
+                          ev = p.next()
+                      }
+                  }
+
+                  // varaq nomlari
+                  val names = ArrayList<String>()
+                  files["xl/workbook.xml"]?.let { d ->
+                      val p = parser(d)
+                      var ev = p.eventType
+                      while (ev != XmlPullParser.END_DOCUMENT) {
+                          if (ev == XmlPullParser.START_TAG && p.local() == "sheet") names.add(p.at("name"))
+                          ev = p.next()
+                      }
+                  }
+
+                  val num = Regex("sheet(\\d+)\\.xml")
+                  val ordered = sheets.sortedBy { num.find(it.key)?.groupValues?.get(1)?.toIntOrNull() ?: 0 }
+                  val out = StringBuilder()
+                  for ((idx, entry) in ordered.withIndex()) {
+                      val rows = ArrayList<List<String>>()
+                      val p = parser(entry.value)
+                      var row = ArrayList<String>()
+                      var ref = ""
+                      var type = ""
+                      var v = ""
+                      val inl = StringBuilder()
+                      var ev = p.eventType
+                      while (ev != XmlPullParser.END_DOCUMENT) {
+                          if (ev == XmlPullParser.START_TAG) {
+                              when (p.local()) {
+                                  "row" -> row = ArrayList()
+                                  "c" -> { ref = p.at("r"); type = p.at("t"); v = ""; inl.setLength(0) }
+                                  "v" -> v = p.nextText()
+                                  "t" -> inl.append(p.nextText())
+                              }
+                          } else if (ev == XmlPullParser.END_TAG) {
+                              when (p.local()) {
+                                  "c" -> {
+                                      val text = when (type) {
+                                          "s" -> shared.getOrElse(v.toIntOrNull() ?: -1) { "" }
+                                          "inlineStr" -> inl.toString()
+                                          "b" -> if (v == "1") "TRUE" else "FALSE"
+                                          else -> v
+                                      }
+                                      var col = 0
+                                      for (ch in ref) { if (ch in 'A'..'Z') col = col * 26 + (ch - 'A' + 1) else break }
+                                      col = maxOf(col - 1, 0)
+                                      while (row.size <= col) row.add("")
+                                      row[col] = cellText(text)
+                                  }
+                                  "row" -> {
+                                      while (row.isNotEmpty() && row.last().isEmpty()) row.removeAt(row.size - 1)
+                                      if (row.isNotEmpty()) rows.add(row)
+                                  }
+                              }
+                          }
+                          ev = p.next()
+                      }
+                      if (rows.isEmpty()) continue
+                      out.append("## ").append(names.getOrElse(idx) { "Varaq ${idx + 1}" }).append("\n")
+                      appendTable(out, rows)
+                  }
+                  return tidy(out)
+              }
+
+              // ---------- CSV / TSV ----------
+
+              private fun csv(text: String, delimiter: Char?): String {
+                  val first = text.lineSequence().firstOrNull() ?: ""
+                  val d = delimiter ?: listOf(',', ';', '\t').maxByOrNull { c -> first.count { it == c } } ?: ','
+                  val rows = ArrayList<List<String>>()
+                  var row = ArrayList<String>()
+                  val f = StringBuilder()
+                  var q = false
+                  var i = 0
+                  while (i < text.length) {
+                      val c = text[i]
+                      if (q) {
+                          if (c == '"') {
+                              if (i + 1 < text.length && text[i + 1] == '"') { f.append('"'); i++ } else q = false
+                          } else f.append(c)
+                      } else when (c) {
+                          '"' -> q = true
+                          d -> { row.add(cellText(f.toString())); f.setLength(0) }
+                          '\n' -> {
+                              row.add(cellText(f.toString())); f.setLength(0)
+                              if (row.any { it.isNotEmpty() }) rows.add(row)
+                              row = ArrayList()
+                          }
+                          else -> f.append(c)
+                      }
+                      i++
+                  }
+                  if (f.isNotEmpty() || row.isNotEmpty()) {
+                      row.add(cellText(f.toString()))
+                      if (row.any { it.isNotEmpty() }) rows.add(row)
+                  }
+                  val out = StringBuilder()
+                  appendTable(out, rows)
+                  return tidy(out)
+              }
+
+              // ---------- JSON ----------
+
+              private fun json(text: String): String {
+                  val t = text.trim()
+                  val pretty = try {
+                      if (t.startsWith("[")) JSONArray(t).toString(2) else JSONObject(t).toString(2)
+                  } catch (e: Exception) {
+                      t
+                  }
+                  return "```json\n" + pretty.replace("\\/", "/") + "\n```\n"
+              }
+
+              // ---------- HTML ----------
+
+              private val inlineTags = setOf(
+                  "a", "span", "strong", "b", "em", "i", "u", "s", "code", "small", "sup", "sub",
+                  "br", "img", "label", "font", "mark", "abbr", "cite"
+              )
+
+              fun html(input: InputStream): String {
+                  val doc = Jsoup.parse(input, "UTF-8", "")
+                  val sb = StringBuilder()
+                  block(doc.body(), sb)
+                  return tidy(sb)
+              }
+
+              private fun inlineMd(n: org.jsoup.nodes.Node): String {
+                  if (n is TextNode) return n.text()
+                  if (n !is Element) return ""
+                  val inner = n.childNodes().joinToString("") { inlineMd(it) }
+                  return when (n.tagName().lowercase()) {
+                      "script", "style", "noscript", "img" -> ""
+                      "br" -> "  \n"
+                      "strong", "b" -> if (inner.isBlank()) inner else "**" + inner.trim() + "**"
+                      "em", "i" -> if (inner.isBlank()) inner else "*" + inner.trim() + "*"
+                      "code" -> "`$inner`"
+                      "a" -> {
+                          val href = n.attr("href")
+                          if (href.isNotEmpty() && inner.isNotBlank()) "[" + inner.trim() + "](" + href + ")" else inner
+                      }
+                      else -> inner
+                  }
+              }
+
+              private fun block(el: Element, sb: StringBuilder) {
+                  val buf = StringBuilder()
+                  fun flush() {
+                      val t = buf.toString().replace(Regex("[ \\t]+"), " ").trim()
+                      if (t.isNotEmpty()) sb.append(t).append("\n\n")
+                      buf.setLength(0)
+                  }
+                  for (n in el.childNodes()) {
+                      if (n is TextNode) { buf.append(n.text()); continue }
+                      if (n !is Element) continue
+                      val tag = n.tagName().lowercase()
+                      if (tag in inlineTags) { buf.append(inlineMd(n)); continue }
+                      flush()
+                      when {
+                          tag == "script" || tag == "style" || tag == "noscript" || tag == "head" -> {}
+                          tag.length == 2 && tag[0] == 'h' && tag[1] in '1'..'6' -> {
+                              val t = inlineMd(n).trim()
+                              if (t.isNotEmpty()) sb.append("#".repeat(tag[1] - '0')).append(" ").append(t).append("\n\n")
+                          }
+                          tag == "p" -> {
+                              val t = inlineMd(n).trim()
+                              if (t.isNotEmpty()) sb.append(t).append("\n\n")
+                          }
+                          tag == "ul" || tag == "ol" -> { list(n, sb, 0); sb.append("\n") }
+                          tag == "pre" -> sb.append("```\n").append(n.wholeText()).append("\n```\n\n")
+                          tag == "blockquote" -> {
+                              val inner = StringBuilder()
+                              block(n, inner)
+                              inner.toString().trim().lines().forEach { sb.append("> ").append(it).append("\n") }
+                              sb.append("\n")
+                          }
+                          tag == "hr" -> sb.append("---\n\n")
+                          tag == "table" -> {
+                              val rows = ArrayList<List<String>>()
+                              for (tr in n.select("tr")) {
+                                  rows.add(
+                                      tr.children().filter { it.tagName() == "td" || it.tagName() == "th" }
+                                          .map { cellText(inlineMd(it)) }
+                                  )
+                              }
+                              appendTable(sb, rows.filter { it.isNotEmpty() })
+                          }
+                          else -> block(n, sb)
+                      }
+                  }
+                  flush()
+              }
+
+              private fun list(el: Element, sb: StringBuilder, depth: Int) {
+                  val ordered = el.tagName().equals("ol", true)
+                  var i = 1
+                  for (li in el.children()) {
+                      if (!li.tagName().equals("li", true)) continue
+                      val own = StringBuilder()
+                      val subs = ArrayList<Element>()
+                      for (n in li.childNodes()) {
+                          if (n is Element && (n.tagName() == "ul" || n.tagName() == "ol")) subs.add(n)
+                          else own.append(inlineMd(n))
+                      }
+                      val marker = if (ordered) "${i++}. " else "- "
+                      sb.append("  ".repeat(depth)).append(marker)
+                          .append(own.toString().replace(Regex("\\s+"), " ").trim()).append("\n")
+                      for (s in subs) list(s, sb, depth + 1)
+                  }
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/tommy/mdconv
+          cat > app/src/main/java/com/tommy/mdconv/PdfTools.kt <<'EOF'
+          package com.tommy.mdconv
+
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.Color
+          import android.graphics.Matrix
+          import android.graphics.pdf.PdfRenderer
+          import android.media.ExifInterface
+          import android.os.ParcelFileDescriptor
+          import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+          import com.tom_roush.pdfbox.pdmodel.PDDocument
+          import com.tom_roush.pdfbox.pdmodel.PDPage
+          import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
+          import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+          import com.tom_roush.pdfbox.pdmodel.graphics.image.JPEGFactory
+          import com.tom_roush.pdfbox.pdmodel.graphics.image.LosslessFactory
+          import java.io.File
+          import java.io.InputStream
+          import java.io.OutputStream
+
+          object PdfTools {
+
+              private const val RENDER_SCALE = 2f
+              private const val MAX_SIDE = 3000f
+
+              private fun init(ctx: Context) = PDFBoxResourceLoader.init(ctx.applicationContext)
+
+              private fun bad(t: String): Nothing =
+                  throw IllegalArgumentException("Notoʻgʻri yozuv: \"$t\"")
+
+              /** "1-3,5,8-" -> 0-asosli sahifa indekslari (tartib saqlanadi). */
+              fun parseRanges(spec: String, total: Int): List<Int> {
+                  val out = ArrayList<Int>()
+                  for (raw in spec.split(',', ';')) {
+                      val t = raw.trim()
+                      if (t.isEmpty()) continue
+                      val parts = t.split('-').map { it.trim() }
+                      val a = (if (parts[0].isEmpty()) 1 else parts[0].toIntOrNull()) ?: bad(t)
+                      val b = when (parts.size) {
+                          1 -> a
+                          2 -> (if (parts[1].isEmpty()) total else parts[1].toIntOrNull()) ?: bad(t)
+                          else -> bad(t)
+                      }
+                      if (a !in 1..total || b !in 1..total) {
+                          throw IllegalArgumentException("Sahifa raqami 1 dan $total gacha boʻlishi kerak: \"$t\"")
+                      }
+                      if (a <= b) for (k in a..b) out.add(k - 1) else for (k in a downTo b) out.add(k - 1)
+                  }
+                  if (out.isEmpty()) throw IllegalArgumentException("Sahifalar koʻrsatilmagan")
+                  return out
+              }
+
+              fun pageCount(ctx: Context, input: InputStream): Int {
+                  init(ctx)
+                  return PDDocument.load(input).use { it.numberOfPages }
+              }
+
+              /** PDFlarni berilgan tartibda bitta PDFga birlashtiradi. */
+              fun merge(ctx: Context, count: Int, open: (Int) -> InputStream, out: OutputStream) {
+                  init(ctx)
+                  val dest = PDDocument()
+                  val sources = ArrayList<PDDocument>()
+                  try {
+                      for (k in 0 until count) {
+                          val d = open(k).use { PDDocument.load(it) }
+                          sources.add(d)
+                          for (i in 0 until d.numberOfPages) dest.importPage(d.getPage(i))
+                      }
+                      dest.save(out)
+                  } finally {
+                      dest.close()
+                      for (s in sources) s.close()
+                  }
+              }
+
+              /** Tanlangan sahifalardan bitta yangi PDF yasaydi. */
+              fun extract(ctx: Context, input: InputStream, spec: String, out: OutputStream) {
+                  init(ctx)
+                  PDDocument.load(input).use { src ->
+                      val idx = parseRanges(spec, src.numberOfPages)
+                      PDDocument().use { dest ->
+                          for (i in idx) dest.importPage(src.getPage(i))
+                          dest.save(out)
+                      }
+                  }
+              }
+
+              /** Har sahifani alohida PDFga ajratadi. Bo'sh spec = hamma sahifa. */
+              fun splitEach(ctx: Context, input: InputStream, spec: String, sink: (Int) -> OutputStream): Int {
+                  init(ctx)
+                  var n = 0
+                  PDDocument.load(input).use { src ->
+                      val idx = if (spec.isBlank()) (0 until src.numberOfPages).toList()
+                      else parseRanges(spec, src.numberOfPages)
+                      for (i in idx) {
+                          PDDocument().use { d ->
+                              d.importPage(src.getPage(i))
+                              sink(i + 1).use { os -> d.save(os) }
+                          }
+                          n++
+                      }
+                  }
+                  return n
+              }
+
+              /** Sahifalarni burish. Bo'sh spec = hamma sahifa. */
+              fun rotate(ctx: Context, input: InputStream, spec: String, degrees: Int, out: OutputStream): Int {
+                  init(ctx)
+                  var n = 0
+                  PDDocument.load(input).use { d ->
+                      val idx = if (spec.isBlank()) (0 until d.numberOfPages).toList()
+                      else parseRanges(spec, d.numberOfPages).distinct()
+                      for (i in idx) {
+                          val p = d.getPage(i)
+                          p.rotation = ((p.rotation + degrees) % 360 + 360) % 360
+                          n++
+                      }
+                      d.save(out)
+                  }
+                  return n
+              }
+
+              /** Sahifalarni o'chirish. */
+              fun delete(ctx: Context, input: InputStream, spec: String, out: OutputStream): Int {
+                  init(ctx)
+                  var n = 0
+                  PDDocument.load(input).use { d ->
+                      val idx = parseRanges(spec, d.numberOfPages).distinct().sortedDescending()
+                      if (idx.size >= d.numberOfPages) {
+                          throw IllegalArgumentException("Hamma sahifani oʻchirib boʻlmaydi")
+                      }
+                      for (i in idx) { d.removePage(i); n++ }
+                      d.save(out)
+                  }
+                  return n
+              }
+
+              /** Rasmlarni (JPG/PNG) PDFga: har rasm bitta A4 sahifada. */
+              fun imagesToPdf(ctx: Context, names: List<String>, open: (Int) -> InputStream, out: OutputStream) {
+                  init(ctx)
+                  PDDocument().use { doc ->
+                      for (i in names.indices) {
+                          val bmp = decode(open, i)
+                          val a4 = PDRectangle.A4
+                          val size = if (bmp.width > bmp.height) PDRectangle(a4.height, a4.width) else a4
+                          val page = PDPage(size)
+                          doc.addPage(page)
+                          val lower = names[i].lowercase()
+                          val img = if (lower.endsWith(".png") || lower.endsWith(".webp")) {
+                              LosslessFactory.createFromImage(doc, bmp)
+                          } else {
+                              JPEGFactory.createFromImage(doc, bmp, 0.85f)
+                          }
+                          val margin = 24f
+                          val scale = minOf(
+                              (size.width - 2 * margin) / bmp.width,
+                              (size.height - 2 * margin) / bmp.height
+                          )
+                          val w = bmp.width * scale
+                          val h = bmp.height * scale
+                          PDPageContentStream(doc, page).use { cs ->
+                              cs.drawImage(img, (size.width - w) / 2, (size.height - h) / 2, w, h)
+                          }
+                          bmp.recycle()
+                      }
+                      doc.save(out)
+                  }
+              }
+
+              private fun decode(open: (Int) -> InputStream, i: Int): Bitmap {
+                  val o = BitmapFactory.Options()
+                  o.inJustDecodeBounds = true
+                  open(i).use { BitmapFactory.decodeStream(it, null, o) }
+                  var s = 1
+                  while (maxOf(o.outWidth, o.outHeight) / s > 3500) s *= 2
+                  val o2 = BitmapFactory.Options()
+                  o2.inSampleSize = s
+                  val bmp = open(i).use { BitmapFactory.decodeStream(it, null, o2) }
+                      ?: throw IllegalArgumentException("Rasm oʻqilmadi")
+                  val deg = open(i).use { exifDegrees(it) }
+                  if (deg == 0) return bmp
+                  val m = Matrix()
+                  m.postRotate(deg.toFloat())
+                  val r = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                  bmp.recycle()
+                  return r
+              }
+
+              private fun exifDegrees(ins: InputStream): Int = try {
+                  when (ExifInterface(ins).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                      ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                      ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                      ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                      else -> 0
+                  }
+              } catch (e: Exception) {
+                  0
+              }
+
+              /** PDF sahifalarini rasmga aylantiradi (Android PdfRenderer). Bo'sh spec = hamma sahifa. */
+              fun pdfToImages(
+                  ctx: Context, input: InputStream, spec: String, png: Boolean, sink: (Int) -> OutputStream
+              ): Int {
+                  val tmp = File(ctx.cacheDir, "pdf2img.pdf")
+                  tmp.outputStream().use { o -> input.copyTo(o) }
+                  var n = 0
+                  try {
+                      ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
+                          PdfRenderer(fd).use { r ->
+                              val idx = if (spec.isBlank()) (0 until r.pageCount).toList()
+                              else parseRanges(spec, r.pageCount)
+                              for (i in idx) {
+                                  r.openPage(i).use { page ->
+                                      val sc = minOf(RENDER_SCALE, MAX_SIDE / maxOf(page.width, page.height))
+                                      val bmp = Bitmap.createBitmap(
+                                          (page.width * sc).toInt(), (page.height * sc).toInt(), Bitmap.Config.ARGB_8888
+                                      )
+                                      bmp.eraseColor(Color.WHITE)
+                                      page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                      val fmt = if (png) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
+                                      sink(i + 1).use { os -> bmp.compress(fmt, 92, os) }
+                                      bmp.recycle()
+                                  }
+                                  n++
+                              }
+                          }
+                      }
+                  } finally {
+                      tmp.delete()
+                  }
+                  return n
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/tommy/mdconv
+          cat > app/src/main/java/com/tommy/mdconv/MainActivity.kt <<'EOF'
+          package com.tommy.mdconv
+
+          import android.app.Activity
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Typeface
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.DocumentsContract
+          import android.provider.OpenableColumns
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.io.IOException
+          import java.io.OutputStream
+
+          class MainActivity : Activity() {
+
+              private enum class Mode { MENU, MD, MERGE, SPLIT, ROTATE, IMG2PDF, PDF2IMG }
+
+              companion object {
+                  const val PICK = 1
+                  const val SAVE_FILE = 2
+                  const val SAVE_TREE = 3
+                  const val PDF = "application/pdf"
+                  const val BIN = "application/octet-stream"
+              }
+
+              private var mode = Mode.MENU
+              private lateinit var root: LinearLayout
+              private lateinit var listBox: LinearLayout
+              private lateinit var status: TextView
+              private lateinit var preview: TextView
+              private var range: EditText? = null
+              private var saveBtn: Button? = null
+              private var copyBtn: Button? = null
+
+              private val uris = ArrayList<Uri>()
+              private val names = ArrayList<String>()
+              private var results: List<Pair<String, String>> = emptyList()
+              private var pendingFile: ((Uri) -> Unit)? = null
+              private var pendingTree: ((Uri) -> Unit)? = null
+
+              // ---------- umumiy ----------
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val pad = dp(16)
+                  root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(pad, pad, pad, pad)
+                  setContentView(root)
+                  showMenu()
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onBackPressed() {
+                  if (mode != Mode.MENU) showMenu() else super.onBackPressed()
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+
+              private fun addText(t: String, size: Float, bold: Boolean) {
+                  val v = TextView(this)
+                  v.text = t
+                  v.textSize = size
+                  if (bold) v.setTypeface(null, Typeface.BOLD)
+                  root.addView(v)
+              }
+
+              private fun addButton(t: String, f: () -> Unit): Button {
+                  val b = Button(this)
+                  b.text = t
+                  b.setOnClickListener { f() }
+                  root.addView(b)
+                  return b
+              }
+
+              private fun addEdit(hint: String): EditText {
+                  val e = EditText(this)
+                  e.hint = hint
+                  e.setSingleLine(true)
+                  root.addView(e)
+                  return e
+              }
+
+              private fun begin(m: Mode, title: String) {
+                  mode = m
+                  uris.clear()
+                  names.clear()
+                  results = emptyList()
+                  range = null
+                  saveBtn = null
+                  copyBtn = null
+                  root.removeAllViews()
+                  addText(title, 20f, true)
+              }
+
+              private fun addBody() {
+                  val body = LinearLayout(this)
+                  body.orientation = LinearLayout.VERTICAL
+                  listBox = LinearLayout(this)
+                  listBox.orientation = LinearLayout.VERTICAL
+                  status = TextView(this)
+                  status.setTextIsSelectable(true)
+                  preview = TextView(this)
+                  preview.setTextIsSelectable(true)
+                  body.addView(listBox)
+                  body.addView(status)
+                  body.addView(preview)
+                  val sv = ScrollView(this)
+                  sv.addView(body)
+                  root.addView(sv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+              }
+
+              private fun showMenu() {
+                  mode = Mode.MENU
+                  root.removeAllViews()
+                  addText("PDF va Markdown asboblari", 22f, true)
+                  addButton("Markdownga o'tkazish (PDF, DOCX, XLSX...)") { showMd() }
+                  addButton("PDFlarni birlashtirish") { showMerge() }
+                  addButton("Sahifalarni ajratish / bo'lish") { showSplit() }
+                  addButton("Sahifalarni burish / o'chirish") { showRotate() }
+                  addButton("Rasm \u2192 PDF") { showImg2Pdf() }
+                  addButton("PDF \u2192 rasm") { showPdf2Img() }
+              }
+
+              private fun pick(multiple: Boolean, mime: String) {
+                  val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                  i.addCategory(Intent.CATEGORY_OPENABLE)
+                  i.type = mime
+                  if (multiple) i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                  startActivityForResult(i, PICK)
+              }
+
+              private fun askFile(suggested: String, mime: String, job: (Uri) -> Unit) {
+                  pendingFile = job
+                  val i = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                  i.addCategory(Intent.CATEGORY_OPENABLE)
+                  i.type = mime
+                  i.putExtra(Intent.EXTRA_TITLE, suggested)
+                  startActivityForResult(i, SAVE_FILE)
+              }
+
+              private fun askTree(job: (Uri) -> Unit) {
+                  pendingTree = job
+                  toast("Natija saqlanadigan papkani tanlang")
+                  startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), SAVE_TREE)
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (resultCode != RESULT_OK || data == null) return
+                  when (requestCode) {
+                      PICK -> {
+                          val got = ArrayList<Uri>()
+                          val clip = data.clipData
+                          if (clip != null) {
+                              for (k in 0 until clip.itemCount) got.add(clip.getItemAt(k).uri)
+                          } else data.data?.let { got.add(it) }
+                          if (got.isEmpty()) return
+                          val append = mode == Mode.MERGE || mode == Mode.IMG2PDF
+                          if (!append) { uris.clear(); names.clear() }
+                          for (u in got) { uris.add(u); names.add(displayName(u)) }
+                          onPicked()
+                      }
+                      SAVE_FILE -> data.data?.let { pendingFile?.invoke(it) }
+                      SAVE_TREE -> data.data?.let { pendingTree?.invoke(it) }
+                  }
+              }
+
+              private fun onPicked() {
+                  when (mode) {
+                      Mode.MD -> convertAll()
+                      Mode.MERGE, Mode.IMG2PDF -> renderOrder()
+                      Mode.SPLIT, Mode.ROTATE, Mode.PDF2IMG -> countPages()
+                      Mode.MENU -> {}
+                  }
+              }
+
+              private fun displayName(uri: Uri): String {
+                  contentResolver.query(uri, null, null, null, null)?.use { c ->
+                      val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                      if (i >= 0 && c.moveToFirst()) return c.getString(i)
+                  }
+                  return uri.lastPathSegment ?: "fayl"
+              }
+
+              private fun base(): String = names.firstOrNull()?.substringBeforeLast('.') ?: "natija"
+
+              private fun pad(n: Int) = n.toString().padStart(3, '0')
+
+              private fun spec(): String = range?.text?.toString()?.trim() ?: ""
+
+              private fun need(n: Int): Boolean {
+                  if (uris.size < n) {
+                      toast(if (n == 1) "Avval fayl tanlang" else "Kamida $n ta fayl tanlang")
+                      return false
+                  }
+                  return true
+              }
+
+              /** Ishni orqa oqimda bajaradi, natija matnini ekranga chiqaradi. */
+              private fun job(work: () -> String) {
+                  status.text = "Ishlayapti..."
+                  Thread {
+                      val msg = try {
+                          work()
+                      } catch (e: Throwable) {
+                          "Xato: ${e.javaClass.simpleName}: ${e.message}"
+                      }
+                      runOnUiThread { status.text = msg }
+                  }.start()
+              }
+
+              private fun input(i: Int) = contentResolver.openInputStream(uris[i])!!
+
+              private fun output(u: Uri): OutputStream = contentResolver.openOutputStream(u, "wt")!!
+
+              private fun newDoc(tree: Uri, mime: String, name: String): OutputStream {
+                  val parent = DocumentsContract.buildDocumentUriUsingTree(
+                      tree, DocumentsContract.getTreeDocumentId(tree)
+                  )
+                  val u = DocumentsContract.createDocument(contentResolver, parent, mime, name)
+                      ?: throw IOException("Fayl yaratilmadi: $name")
+                  return output(u)
+              }
+
+              private fun countPages() {
+                  status.text = "Fayl: ${names[0]}\nSahifalar sanalmoqda..."
+                  val u = uris[0]
+                  val n = names[0]
+                  Thread {
+                      val r = runCatching {
+                          contentResolver.openInputStream(u)!!.use { PdfTools.pageCount(this@MainActivity, it) }
+                      }
+                      runOnUiThread {
+                          r.onSuccess { status.text = "Fayl: $n\nSahifalar soni: $it" }
+                              .onFailure { status.text = "Xato: ${it.javaClass.simpleName}: ${it.message}" }
+                      }
+                  }.start()
+              }
+
+              private fun renderOrder() {
+                  listBox.removeAllViews()
+                  for (i in uris.indices) {
+                      val row = LinearLayout(this)
+                      row.orientation = LinearLayout.HORIZONTAL
+                      val t = TextView(this)
+                      t.text = "${i + 1}. ${names[i]}"
+                      row.addView(t, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                      row.addView(smallBtn("\u2191") { move(i, -1) })
+                      row.addView(smallBtn("\u2193") { move(i, 1) })
+                      row.addView(smallBtn("\u2715") { drop(i) })
+                      listBox.addView(row)
+                  }
+                  status.text = "Fayllar: ${uris.size}"
+              }
+
+              private fun smallBtn(t: String, f: () -> Unit): Button {
+                  val b = Button(this)
+                  b.text = t
+                  b.setOnClickListener { f() }
+                  return b
+              }
+
+              private fun move(i: Int, d: Int) {
+                  val j = i + d
+                  if (j !in uris.indices) return
+                  java.util.Collections.swap(uris, i, j)
+                  java.util.Collections.swap(names, i, j)
+                  renderOrder()
+              }
+
+              private fun drop(i: Int) {
+                  uris.removeAt(i)
+                  names.removeAt(i)
+                  renderOrder()
+              }
+
+              // ---------- Markdown ----------
+
+              private fun showMd() {
+                  begin(Mode.MD, "Markdownga o'tkazish")
+                  addButton("Fayllarni tanlash") { pick(true, "*/*") }
+                  addText("PDF, DOCX, PPTX, XLSX, CSV, JSON, HTML, TXT", 12f, false)
+                  saveBtn = addButton("Saqlash (.md)") { saveMd() }
+                  copyBtn = addButton("Nusxalash") { copyMd() }
+                  saveBtn?.isEnabled = false
+                  copyBtn?.isEnabled = false
+                  addBody()
+              }
+
+              private fun convertAll() {
+                  status.text = "O'tkazilmoqda: ${uris.size} ta fayl ..."
+                  preview.text = ""
+                  saveBtn?.isEnabled = false
+                  copyBtn?.isEnabled = false
+                  val us = ArrayList(uris)
+                  val ns = ArrayList(names)
+                  Thread {
+                      val ok = ArrayList<Pair<String, String>>()
+                      val log = StringBuilder()
+                      for (k in us.indices) {
+                          val name = ns[k]
+                          try {
+                              val md = contentResolver.openInputStream(us[k])!!.use { ins ->
+                                  Converter.convert(this@MainActivity, name, ins)
+                              }
+                              ok.add(name.substringBeforeLast('.') + ".md" to md)
+                              log.append("OK  ").append(name).append(" (").append(md.length).append(")\n")
+                          } catch (e: Throwable) {
+                              log.append("XATO ").append(name).append(": ")
+                                  .append(e.javaClass.simpleName).append(": ").append(e.message).append("\n")
+                          }
+                      }
+                      runOnUiThread {
+                          results = ok
+                          status.text = log.toString().trim()
+                          preview.text = ok.joinToString("\n\n--------\n\n") { "# ${it.first}\n\n${it.second}" }
+                              .take(20000)
+                          saveBtn?.isEnabled = ok.isNotEmpty()
+                          copyBtn?.isEnabled = ok.isNotEmpty()
+                      }
+                  }.start()
+              }
+
+              private fun copyMd() {
+                  val all = if (results.size == 1) results[0].second
+                  else results.joinToString("\n\n---\n\n") { "<!-- ${it.first} -->\n\n${it.second}" }
+                  val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                  cm.setPrimaryClip(ClipData.newPlainText("markdown", all))
+                  toast("Nusxalandi")
+              }
+
+              private fun saveMd() {
+                  val rs = results
+                  if (rs.isEmpty()) return
+                  if (rs.size == 1) {
+                      askFile(rs[0].first, BIN) { u ->
+                          job { output(u).use { it.write(rs[0].second.toByteArray()) }; "Saqlandi: ${rs[0].first}" }
+                      }
+                  } else {
+                      askTree { tree ->
+                          job {
+                              for ((n, t) in rs) newDoc(tree, BIN, n).use { it.write(t.toByteArray()) }
+                              "Saqlandi: ${rs.size} ta fayl"
+                          }
+                      }
+                  }
+              }
+
+              // ---------- Birlashtirish ----------
+
+              private fun showMerge() {
+                  begin(Mode.MERGE, "PDFlarni birlashtirish")
+                  addButton("PDFlarni tanlash / qo'shish") { pick(true, PDF) }
+                  addButton("Birlashtirish") { doMerge() }
+                  addText("Tartibni \u2191 \u2193 tugmalari bilan o'zgartiring", 12f, false)
+                  addBody()
+              }
+
+              private fun doMerge() {
+                  if (!need(2)) return
+                  val us = ArrayList(uris)
+                  askFile("birlashgan.pdf", PDF) { out ->
+                      job {
+                          output(out).use { os ->
+                              PdfTools.merge(this@MainActivity, us.size, { contentResolver.openInputStream(us[it])!! }, os)
+                          }
+                          "Tayyor: ${us.size} ta PDF birlashtirildi"
+                      }
+                  }
+              }
+
+              // ---------- Ajratish / bo'lish ----------
+
+              private fun showSplit() {
+                  begin(Mode.SPLIT, "Sahifalarni ajratish / bo'lish")
+                  addButton("PDF tanlash") { pick(false, PDF) }
+                  range = addEdit("Sahifalar, masalan: 1-3,5,8-")
+                  addButton("Tanlangan sahifalarni bitta PDFga ajratish") { doExtract() }
+                  addButton("Har sahifani alohida PDF qilish (papkaga)") { doSplitEach() }
+                  addBody()
+              }
+
+              private fun doExtract() {
+                  if (!need(1)) return
+                  val s = spec()
+                  if (s.isEmpty()) { toast("Sahifalarni yozing, masalan 1-3,5"); return }
+                  val u = uris[0]
+                  askFile("${base()}_ajratma.pdf", PDF) { out ->
+                      job {
+                          contentResolver.openInputStream(u)!!.use { ins ->
+                              output(out).use { os -> PdfTools.extract(this@MainActivity, ins, s, os) }
+                          }
+                          "Tayyor: ajratma PDF saqlandi"
+                      }
+                  }
+              }
+
+              private fun doSplitEach() {
+                  if (!need(1)) return
+                  val s = spec()
+                  val u = uris[0]
+                  val b = base()
+                  askTree { tree ->
+                      job {
+                          val n = contentResolver.openInputStream(u)!!.use { ins ->
+                              PdfTools.splitEach(this@MainActivity, ins, s) { p -> newDoc(tree, PDF, "${b}_${pad(p)}.pdf") }
+                          }
+                          "Tayyor: $n ta PDF"
+                      }
+                  }
+              }
+
+              // ---------- Burish / o'chirish ----------
+
+              private fun showRotate() {
+                  begin(Mode.ROTATE, "Sahifalarni burish / o'chirish")
+                  addButton("PDF tanlash") { pick(false, PDF) }
+                  range = addEdit("Sahifalar (bo'sh = hammasi), masalan: 2,4-6")
+                  addButton("\u21BB 90\u00B0 o'ngga") { doRotate(90) }
+                  addButton("\u21BA 90\u00B0 chapga") { doRotate(270) }
+                  addButton("180\u00B0") { doRotate(180) }
+                  addButton("Ko'rsatilgan sahifalarni o'chirish") { doDelete() }
+                  addBody()
+              }
+
+              private fun doRotate(deg: Int) {
+                  if (!need(1)) return
+                  val s = spec()
+                  val u = uris[0]
+                  askFile("${base()}_burilgan.pdf", PDF) { out ->
+                      job {
+                          val n = contentResolver.openInputStream(u)!!.use { ins ->
+                              output(out).use { os -> PdfTools.rotate(this@MainActivity, ins, s, deg, os) }
+                          }
+                          "Tayyor: $n ta sahifa burildi"
+                      }
+                  }
+              }
+
+              private fun doDelete() {
+                  if (!need(1)) return
+                  val s = spec()
+                  if (s.isEmpty()) { toast("Oʻchiriladigan sahifalarni yozing"); return }
+                  val u = uris[0]
+                  askFile("${base()}_tahrir.pdf", PDF) { out ->
+                      job {
+                          val n = contentResolver.openInputStream(u)!!.use { ins ->
+                              output(out).use { os -> PdfTools.delete(this@MainActivity, ins, s, os) }
+                          }
+                          "Tayyor: $n ta sahifa o'chirildi"
+                      }
+                  }
+              }
+
+              // ---------- Rasm -> PDF ----------
+
+              private fun showImg2Pdf() {
+                  begin(Mode.IMG2PDF, "Rasm \u2192 PDF")
+                  addButton("Rasmlarni tanlash / qo'shish") { pick(true, "image/*") }
+                  addButton("PDF yaratish") { doImg2Pdf() }
+                  addText("Har rasm bitta sahifa. Tartib: \u2191 \u2193", 12f, false)
+                  addBody()
+              }
+
+              private fun doImg2Pdf() {
+                  if (!need(1)) return
+                  val us = ArrayList(uris)
+                  val ns = ArrayList(names)
+                  askFile("rasmlar.pdf", PDF) { out ->
+                      job {
+                          output(out).use { os ->
+                              PdfTools.imagesToPdf(this@MainActivity, ns, { contentResolver.openInputStream(us[it])!! }, os)
+                          }
+                          "Tayyor: ${us.size} ta rasm PDFga o'tkazildi"
+                      }
+                  }
+              }
+
+              // ---------- PDF -> rasm ----------
+
+              private fun showPdf2Img() {
+                  begin(Mode.PDF2IMG, "PDF \u2192 rasm")
+                  addButton("PDF tanlash") { pick(false, PDF) }
+                  range = addEdit("Sahifalar (bo'sh = hammasi), masalan: 1-3")
+                  addButton("PNG qilib saqlash (papkaga)") { doPdf2Img(true) }
+                  addButton("JPG qilib saqlash (papkaga)") { doPdf2Img(false) }
+                  addBody()
+              }
+
+              private fun doPdf2Img(png: Boolean) {
+                  if (!need(1)) return
+                  val s = spec()
+                  val u = uris[0]
+                  val b = base()
+                  val ext = if (png) "png" else "jpg"
+                  val mime = if (png) "image/png" else "image/jpeg"
+                  askTree { tree ->
+                      job {
+                          val n = contentResolver.openInputStream(u)!!.use { ins ->
+                              PdfTools.pdfToImages(this@MainActivity, ins, s, png) { p -> newDoc(tree, mime, "${b}_${pad(p)}.$ext") }
+                          }
+                          "Tayyor: $n ta rasm saqlandi"
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: APK yigish
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: md-converter-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Release yaratish
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: APK build ${{ github.run_number }}
+          files: app/build/outputs/apk/debug/app-debug.apk
